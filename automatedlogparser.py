@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""AutomatedLogParser — SOC authentication-log triage.
+"""AutomatedLogParser: SOC authentication-log triage.
 
 Parses SSH/auth-style logs (syslog ``sshd`` lines plus a few common generic
-auth formats), then runs four explainable detections over the events:
+auth formats), then runs six explainable detections over the events:
 
-* brute force            — many failures for one account from one source
-* password spraying      — few failures each across many accounts, one source
-* success after failures — a login that succeeds shortly after repeated failures
-* high-velocity burst    — failure rate no human typist produces
+* brute force           : many failures for one account from one source
+* password spraying     : few failures each across many accounts, one source
+* distributed credential stuffing: few failures each across many accounts
+  from many sources at once, the botnet shape per-source rules miss
+* invalid-user enumeration: probing which accounts exist
+* success after failures: a login that succeeds shortly after repeated failures
+* high-velocity burst   : failure rate no human typist produces
 
 Every finding carries a severity score, the evidence counts behind it, and a
 MITRE ATT&CK mapping, so an analyst can verify the alert instead of trusting
@@ -117,7 +120,7 @@ def parse_line(line: str, year: int | None = None) -> Event | None:
 
     m = INVALID_USER_RE.search(line)
     if m and "Failed" not in line:
-        # "Invalid user oracle from 192.0.2.10 port 22" — sshd logs this
+        # "Invalid user oracle from 192.0.2.10 port 22": sshd logs this
         # alongside the Failed line, so only count it standalone to avoid
         # double-counting one attempt.
         return Event(ts, m.group("user"), m.group("ip"), success=False,
@@ -150,6 +153,8 @@ def parse_events(data: str, year: int | None = None) -> list[Event]:
 MITRE = {
     "brute_force": ("T1110.001", "Brute Force: Password Guessing"),
     "password_spraying": ("T1110.003", "Brute Force: Password Spraying"),
+    "distributed_credential_stuffing": (
+        "T1110.004", "Brute Force: Credential Stuffing"),
     "success_after_failures": ("T1078", "Valid Accounts"),
     "high_velocity_burst": ("T1110", "Brute Force"),
     "invalid_user_enumeration": ("T1087", "Account Discovery"),
@@ -217,7 +222,11 @@ def detect(events: list[Event], *, brute_threshold: int = 5,
            window_minutes: int = 10, spray_users: int = 5,
            burst_threshold: int = 20, burst_seconds: int = 60,
            success_failures: int = 3,
-           success_window_minutes: int = 30) -> list[Finding]:
+           success_window_minutes: int = 30,
+           stuffing_window_minutes: int = 30,
+           stuffing_sources: int = 5,
+           stuffing_users: int = 10,
+           stuffing_max_per_user: int = 3) -> list[Finding]:
     failures = [e for e in events if not e.success]
     successes = [e for e in events if e.success]
     window = timedelta(minutes=window_minutes)
@@ -246,7 +255,7 @@ def detect(events: list[Event], *, brute_threshold: int = 5,
                  "threshold": brute_threshold},
                 evs[start:start + count]))
 
-    # 2. Password spraying: one source, many accounts, few tries each —
+    # 2. Password spraying: one source, many accounts, few tries each:
     #    the shape that stays under per-account lockout thresholds.
     for ip, evs in sorted(by_ip.items()):
         per_user: dict[str, int] = defaultdict(int)
@@ -275,7 +284,7 @@ def detect(events: list[Event], *, brute_threshold: int = 5,
                 "high_velocity_burst", 70 + min(25, count - burst_threshold),
                 ip, None,
                 f"{count} failed logins from {ip} within "
-                f"{burst_seconds} seconds — automated tooling pace",
+                f"{burst_seconds} seconds: automated tooling pace",
                 {"failures_in_window": count,
                  "window_seconds": burst_seconds,
                  "threshold": burst_threshold},
@@ -295,7 +304,7 @@ def detect(events: list[Event], *, brute_threshold: int = 5,
 
     # 5. Success after failures: the one that pages somebody. A success for
     #    the same account from the same source shortly after repeated
-    #    failures may be the guess that worked — or a user who finally
+    #    failures may be the guess that worked: or a user who finally
     #    remembered their password, which is why evidence is attached.
     for ok in successes:
         prior = [e for e in by_ip_user.get((ok.ip, ok.user), [])
@@ -308,10 +317,145 @@ def detect(events: list[Event], *, brute_threshold: int = 5,
                 "success_after_failures", 80 + min(15, len(prior)),
                 ok.ip, ok.user,
                 f"'{ok.user}' logged in from {ok.ip} after "
-                f"{len(prior)} failed attempts — verify this was the user",
+                f"{len(prior)} failed attempts: verify this was the user",
                 {"failures_before_success": len(prior),
                  "window_minutes": success_window_minutes},
                 prior + [ok]))
+
+    # 6. Distributed credential stuffing: many sources, many accounts, a
+    #    low failure rate per account. Each source stays under per-source
+    #    spraying thresholds and each account stays under lockout, so the
+    #    shape is only visible aggregated across all sources. The
+    #    per-account cap keeps classic brute force from double-firing
+    #    here, and the distinct-source floor keeps single-source spraying
+    #    in its own detection. An occasional success for a targeted
+    #    account inside the window is the stuffed credential that worked,
+    #    so it boosts the score.
+    stuffing_failures = [e for e in failures if e.ip and e.user]
+    if stuffing_failures:
+        stuffing_window = timedelta(minutes=stuffing_window_minutes)
+        if any(e.timestamp is None for e in stuffing_failures):
+            # Undated events cannot be windowed; treat as one window,
+            # same convention as _within().
+            candidate_windows = [stuffing_failures]
+        else:
+            candidate_windows = [
+                [e for e in stuffing_failures
+                 if anchor.timestamp <= e.timestamp
+                 <= anchor.timestamp + stuffing_window]
+                for anchor in stuffing_failures
+            ]
+        best = None  # (sort key, window events, metrics, per_user, hot)
+        for raw_window in candidate_windows:
+            # High-rate guard: an account hammered just outside a
+            # sub-window must not launder brute force into stuffing.
+            # Accounts over the per-account cap in the surrounding
+            # horizon (one window either side; the whole log when
+            # undated) are excluded, and the remaining low-rate
+            # accounts must still clear every floor on their own.
+            stamps = [e.timestamp for e in raw_window if e.timestamp]
+            if stamps:
+                horizon = [e for e in stuffing_failures
+                           if e.timestamp is not None
+                           and min(stamps) - stuffing_window <= e.timestamp
+                           <= max(stamps) + stuffing_window]
+            else:
+                horizon = stuffing_failures
+            horizon_per_user: dict[str, int] = defaultdict(int)
+            for e in horizon:
+                horizon_per_user[e.user] += 1
+            hot_users = sorted(
+                u for u, c in horizon_per_user.items()
+                if c > stuffing_max_per_user
+                and any(e.user == u for e in raw_window))
+            window_events = [e for e in raw_window
+                             if horizon_per_user[e.user]
+                             <= stuffing_max_per_user]
+            per_user: dict[str, int] = defaultdict(int)
+            for e in window_events:
+                per_user[e.user] += 1
+            metrics = {
+                "distinct_sources": len({e.ip for e in window_events}),
+                "distinct_users": len(per_user),
+                "failures_in_window": len(window_events),
+                "max_failures_per_user": max(per_user.values(), default=0),
+            }
+            if (metrics["distinct_sources"] >= stuffing_sources
+                    and metrics["distinct_users"] >= stuffing_users
+                    and metrics["max_failures_per_user"]
+                    <= stuffing_max_per_user):
+                key = (metrics["distinct_users"],
+                       metrics["distinct_sources"],
+                       metrics["failures_in_window"])
+                if best is None or key > best[0]:
+                    best = (key, window_events, metrics, per_user, hot_users)
+        if best is not None:
+            _, window_events, metrics, per_user, hot_users = best
+            targeted = set(per_user)
+            stamps = [e.timestamp for e in window_events if e.timestamp]
+            window_successes = [
+                e for e in successes if e.user in targeted and (
+                    e.timestamp is None or not stamps
+                    or min(stamps) <= e.timestamp
+                    <= min(stamps) + stuffing_window)
+            ]
+            invalid_share = (
+                sum(1 for e in window_events if e.invalid_user)
+                / len(window_events))
+            score = 55
+            factors = ["base 55: distributed low-rate shape"]
+            extra_sources = metrics["distinct_sources"] - stuffing_sources
+            if extra_sources:
+                points = min(15, extra_sources * 2)
+                score += points
+                factors.append(f"+{points}: {extra_sources} sources over "
+                               f"the {stuffing_sources} floor")
+            extra_users = metrics["distinct_users"] - stuffing_users
+            if extra_users:
+                points = min(15, extra_users)
+                score += points
+                factors.append(f"+{points}: {extra_users} accounts over "
+                               f"the {stuffing_users} floor")
+            if invalid_share >= 0.3:
+                score += 5
+                factors.append("+5: high invalid-user share "
+                               f"({invalid_share:.0%})")
+            if window_successes:
+                points = 20 if len(window_successes) >= 3 else 15
+                score += points
+                factors.append(
+                    f"+{points}: {len(window_successes)} success(es) for "
+                    "targeted accounts in window, a stuffed credential "
+                    "may have worked")
+            summary = (
+                f"{metrics['failures_in_window']} failures across "
+                f"{metrics['distinct_sources']} sources and "
+                f"{metrics['distinct_users']} accounts within "
+                f"{stuffing_window_minutes} minutes, max "
+                f"{metrics['max_failures_per_user']} per account: "
+                "distributed credential stuffing shape")
+            if window_successes:
+                summary += (f"; {len(window_successes)} targeted "
+                            "account(s) logged in during the window")
+            findings.append(_finding(
+                "distributed_credential_stuffing", score, None, None,
+                summary,
+                {**metrics,
+                 "window_minutes": stuffing_window_minutes,
+                 "invalid_user_share": round(invalid_share, 3),
+                 "successes_in_window": len(window_successes),
+                 "successful_users": sorted(
+                     {e.user for e in window_successes}),
+                 "sources": sorted({e.ip for e in window_events}),
+                 "users": sorted(per_user),
+                 "excluded_high_rate_users": hot_users,
+                 "thresholds": {
+                     "min_sources": stuffing_sources,
+                     "min_users": stuffing_users,
+                     "max_failures_per_user": stuffing_max_per_user,
+                 },
+                 "score_factors": factors},
+                window_events + window_successes))
 
     findings.sort(key=lambda f: (-f.score, f.detection,
                                  f.source_ip or "", f.user or ""))
@@ -352,7 +496,7 @@ def format_text(report: dict) -> str:
     ]
     if not report["findings"]:
         lines.append("No detection thresholds crossed. "
-                     "That means no known pattern matched — not that the "
+                     "That means no known pattern matched, not that the "
                      "log is guaranteed clean.")
     for f in report["findings"]:
         lines.append(
@@ -386,7 +530,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="automatedlogparser",
         description="Triage SSH/auth logs for brute force, password "
-                    "spraying, and success-after-failures patterns.")
+                    "spraying, distributed credential stuffing, and "
+                    "success-after-failures patterns.")
     ap.add_argument("logfile", nargs="?",
                     help="log file to analyse (default: read stdin)")
     ap.add_argument("--format", choices=("text", "json"), default="text")
